@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       project_name:
-        description: Cloudflare Pages project name (e.g. fylum-web or fylum-landing)
+        description: Cloudflare Pages project name (e.g. scrinol-web or scrinol-landing)
         required: true
         type: string
       build_command:
@@ -29,7 +29,7 @@ permissions:
 jobs:
   build-and-deploy:
     if: github.event.pull_request.head.repo.full_name == github.repository || github.event_name != 'pull_request'
-    runs-on: [self-hosted, macOS, ARM64, fylum-light]
+    runs-on: [self-hosted, macOS, ARM64, scrinol-light]
     env:
       NODE_OPTIONS: "--max-old-space-size=1024"
     steps:
@@ -61,7 +61,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          CF_PAGES_TOKEN="$(security find-generic-password -s fylum-cf-pages-token -w)"
+          CF_PAGES_TOKEN="$(security find-generic-password -s scrinol-cf-pages-token -w)"
           BRANCH="preview"
           [[ "${GITHUB_REF}" == "refs/heads/main" ]] && BRANCH="main"
           CLOUDFLARE_API_TOKEN="$CF_PAGES_TOKEN" npx --yes wrangler pages deploy "$DIST_DIR" \

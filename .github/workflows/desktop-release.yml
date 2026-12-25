@@ -31,7 +31,7 @@ on:
         description: Cloudflare R2 bucket name for downloads
         required: false
         type: string
-        default: fylum-downloads
+        default: scrinol-downloads
 
 permissions:
   contents: read
@@ -39,7 +39,7 @@ permissions:
 jobs:
   release:
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.repository_owner == 'blue-clover-labs'
-    runs-on: [self-hosted, macOS, ARM64, fylum-heavy]
+    runs-on: [self-hosted, macOS, ARM64, scrinol-heavy]
     env:
       CARGO_BUILD_JOBS: "1"
       RUSTC_WRAPPER: sccache
@@ -49,7 +49,7 @@ jobs:
 
       - uses: actions/checkout@v4
         with:
-          repository: blue-clover-labs/fylum-fleet
+          repository: blue-clover-labs/scrinol-fleet
           path: .fleet
 
       - name: Secret scan (gitleaks)
@@ -67,24 +67,25 @@ jobs:
         run: |
           set -euo pipefail
           source .fleet/scripts/air-heavy-lock.sh
-          air_heavy_lock_acquire "fylum-desktop-${VERSION}"
+          air_heavy_lock_acquire "scrinol-desktop-${VERSION}"
 
           DIST_OUT="dist/v${VERSION}"
           mkdir -p "$DIST_OUT"
 
           # 1. macOS arm64 (native, sequential binaries, codesign + notarytool)
+          # Source Cargo crate/binary names stay `fylum` until the Phase 2–5 repo split.
           CARGO_TARGET_DIR="target-mac" cargo build -j 1 --release --target aarch64-apple-darwin -p fylum --bin fylum
           CARGO_TARGET_DIR="target-mac" cargo build -j 1 --release --target aarch64-apple-darwin -p fylum --bin fylum-cli
-          APPLE_SIGN_ID="$(security find-generic-password -s fylum-apple-dev-id -w)"
+          APPLE_SIGN_ID="$(security find-generic-password -s scrinol-apple-dev-id -w)"
           codesign --force --options runtime --timestamp --sign "$APPLE_SIGN_ID" target-mac/aarch64-apple-darwin/release/fylum
           codesign --force --options runtime --timestamp --sign "$APPLE_SIGN_ID" target-mac/aarch64-apple-darwin/release/fylum-cli
-          DMG_PATH="${DIST_OUT}/Fylum-${VERSION}-macOS-arm64.dmg"
+          DMG_PATH="${DIST_OUT}/Scrinol-${VERSION}-macOS-arm64.dmg"
           if [[ -x tools/build-macos.sh ]]; then
             tools/build-macos.sh --dmg --skip-build --out "$DMG_PATH"
           fi
           if [[ -f "$DMG_PATH" ]]; then
             codesign --force --timestamp --sign "$APPLE_SIGN_ID" "$DMG_PATH"
-            xcrun notarytool submit "$DMG_PATH" --keychain-profile "fylum-notary" --wait
+            xcrun notarytool submit "$DMG_PATH" --keychain-profile "scrinol-notary" --wait
             xcrun stapler staple "$DMG_PATH"
           fi
           rm -rf target-mac
@@ -119,7 +120,7 @@ jobs:
             MANIFEST_KEY="downloads/dev/manifest.json"
           fi
 
-          CF_R2_TOKEN="$(security find-generic-password -s fylum-cf-r2-downloads-token -w)"
+          CF_R2_TOKEN="$(security find-generic-password -s scrinol-cf-r2-downloads-token -w)"
           CLOUDFLARE_API_TOKEN="$CF_R2_TOKEN" python3 - "$DIST_OUT" "$VERSION" "$CHANNEL" "$PREFIX" <<'PY'
           import hashlib, json, os, sys
           dist_dir, version, channel, prefix = sys.argv[1:5]
@@ -138,7 +139,7 @@ jobs:
               json.dump(manifest, f, indent=2, sort_keys=True)
           PY
 
-          UPDATER_KEY_PATH="$(security find-generic-password -s fylum-updater-ed25519-path -w)"
+          UPDATER_KEY_PATH="$(security find-generic-password -s scrinol-updater-ed25519-path -w)"
           openssl pkeyutl -sign -inkey "$UPDATER_KEY_PATH" -rawin -in "${DIST_OUT}/manifest.json" -out "${DIST_OUT}/manifest.json.sig"
 
           for f in "$DIST_OUT"/*; do
@@ -147,6 +148,6 @@ jobs:
             CLOUDFLARE_API_TOKEN="$CF_R2_TOKEN" npx --yes wrangler r2 object put "${R2_BUCKET}/${PREFIX}/${name}" --file "$f" --cache-control "public, max-age=31536000, immutable"
           done
 
-          # Atomic swap of manifest.json and signature (consumed by fylum-landing and desktop updater)
+          # Atomic swap of manifest.json and signature (consumed by scrinol-landing and desktop updater)
           CLOUDFLARE_API_TOKEN="$CF_R2_TOKEN" npx --yes wrangler r2 object put "${R2_BUCKET}/${MANIFEST_KEY}.sig" --file "${DIST_OUT}/manifest.json.sig" --cache-control "public, max-age=60"
           CLOUDFLARE_API_TOKEN="$CF_R2_TOKEN" npx --yes wrangler r2 object put "${R2_BUCKET}/${MANIFEST_KEY}" --file "${DIST_OUT}/manifest.json" --cache-control "public, max-age=60"

@@ -21,7 +21,7 @@ on:
         description: Cloudflare R2 bucket name for direct APK downloads
         required: false
         type: string
-        default: fylum-downloads
+        default: scrinol-downloads
 
 permissions:
   contents: read
@@ -29,7 +29,7 @@ permissions:
 jobs:
   mobile:
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.repository_owner == 'blue-clover-labs'
-    runs-on: [self-hosted, macOS, ARM64, fylum-heavy]
+    runs-on: [self-hosted, macOS, ARM64, scrinol-heavy]
     env:
       CARGO_BUILD_JOBS: "1"
       RUSTC_WRAPPER: sccache
@@ -39,7 +39,7 @@ jobs:
 
       - uses: actions/checkout@v4
         with:
-          repository: blue-clover-labs/fylum-fleet
+          repository: blue-clover-labs/scrinol-fleet
           path: .fleet
 
       - name: Secret scan (gitleaks)
@@ -55,25 +55,25 @@ jobs:
         run: |
           set -euo pipefail
           source .fleet/scripts/air-heavy-lock.sh
-          air_heavy_lock_acquire "fylum-mobile-${VERSION}"
+          air_heavy_lock_acquire "scrinol-mobile-${VERSION}"
 
           # 1. Android (cargo-ndk + Gradle; Google Play Developer account via Keychain)
           if [[ -d "apps/fylum-android" && -d "${ANDROID_HOME:-$HOME/Library/Android/sdk}" ]]; then
             CARGO_TARGET_DIR="target-android" cargo ndk -t arm64-v8a build -j 1 --release
-            export FYLUM_KEYSTORE_PATH="$(security find-generic-password -s fylum-android-keystore-path -w)"
-            export FYLUM_KEYSTORE_PASSWORD="$(security find-generic-password -s fylum-android-keystore-pass -w)"
-            export FYLUM_KEY_ALIAS="$(security find-generic-password -s fylum-android-key-alias -w)"
-            export FYLUM_KEY_PASSWORD="$(security find-generic-password -s fylum-android-key-pass -w)"
+            export SCRINOL_KEYSTORE_PATH="$(security find-generic-password -s scrinol-android-keystore-path -w)"
+            export SCRINOL_KEYSTORE_PASSWORD="$(security find-generic-password -s scrinol-android-keystore-pass -w)"
+            export SCRINOL_KEY_ALIAS="$(security find-generic-password -s scrinol-android-key-alias -w)"
+            export SCRINOL_KEY_PASSWORD="$(security find-generic-password -s scrinol-android-key-pass -w)"
             (cd apps/fylum-android && ./gradlew --no-daemon assembleRelease bundleRelease)
             APK_PATH="apps/fylum-android/app/build/outputs/apk/release/app-release.apk"
             if [[ -f "$APK_PATH" ]]; then
-              CF_R2_TOKEN="$(security find-generic-password -s fylum-cf-r2-downloads-token -w)"
+              CF_R2_TOKEN="$(security find-generic-password -s scrinol-cf-r2-downloads-token -w)"
               PREFIX="downloads/v${VERSION}"
               [[ "$CHANNEL" == "dev" ]] && PREFIX="downloads/dev/v${VERSION}"
-              CLOUDFLARE_API_TOKEN="$CF_R2_TOKEN" npx --yes wrangler r2 object put "${R2_BUCKET}/${PREFIX}/Fylum-${VERSION}-Android-arm64.apk" --file "$APK_PATH" --cache-control "public, max-age=31536000, immutable"
+              CLOUDFLARE_API_TOKEN="$CF_R2_TOKEN" npx --yes wrangler r2 object put "${R2_BUCKET}/${PREFIX}/Scrinol-${VERSION}-Android-arm64.apk" --file "$APK_PATH" --cache-control "public, max-age=31536000, immutable"
             fi
             if [[ "$UPLOAD_STORES" == "true" ]]; then
-              PLAY_SA_PATH="$(security find-generic-password -s fylum-google-play-json-path -w)"
+              PLAY_SA_PATH="$(security find-generic-password -s scrinol-google-play-json-path -w)"
               TRACK="internal"
               [[ "$CHANNEL" == "stable" ]] && TRACK="production"
               echo "Ready to upload AAB to Google Play Console (track=${TRACK}) using service account at ${PLAY_SA_PATH}"
@@ -87,8 +87,8 @@ jobs:
           if [[ -d "/Applications/Xcode.app" && -d "apps/fylum-ios" ]]; then
             CARGO_TARGET_DIR="target-ios" ./apps/fylum-ios/build_ios.sh --device --release --xcodebuild
             if [[ "$UPLOAD_STORES" == "true" ]]; then
-              ASC_KEY_ID="$(security find-generic-password -s fylum-asc-api-key-id -w)"
-              ASC_ISSUER_ID="$(security find-generic-password -s fylum-asc-api-issuer-id -w)"
+              ASC_KEY_ID="$(security find-generic-password -s scrinol-asc-api-key-id -w)"
+              ASC_ISSUER_ID="$(security find-generic-password -s scrinol-asc-api-issuer-id -w)"
               IPA_PATH="$(find apps/fylum-ios/build -name '*.ipa' | head -n 1 || true)"
               if [[ -n "$IPA_PATH" ]]; then
                 xcrun altool --upload-app --type ios --file "$IPA_PATH" --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"

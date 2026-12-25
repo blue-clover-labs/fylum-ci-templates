@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       binary_name:
-        description: Cargo binary name (e.g. fylum-sync-server or fylum-admin)
+        description: Cargo binary name (e.g. scrinol-sync-server or scrinol-admin)
         required: true
         type: string
       service_name:
@@ -12,7 +12,7 @@ on:
         required: true
         type: string
       deploy_ref:
-        description: Host inventory group from fylum-fleet (e.g. canary, production)
+        description: Host inventory group from scrinol-fleet (e.g. canary, production)
         required: false
         type: string
         default: production
@@ -23,7 +23,7 @@ permissions:
 jobs:
   build-and-deploy:
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
-    runs-on: [self-hosted, macOS, ARM64, fylum-light]
+    runs-on: [self-hosted, macOS, ARM64, scrinol-light]
     env:
       CARGO_BUILD_JOBS: "1"
       RUSTC_WRAPPER: sccache
@@ -64,10 +64,10 @@ jobs:
         run: |
           set -euo pipefail
           BIN_PATH="target/x86_64-unknown-linux-musl/release/${BIN_NAME}"
-          DEPLOY_HOST="$(security find-generic-password -s "fylum-deploy-host-${DEPLOY_REF}" -w)"
-          DEPLOY_USER="$(security find-generic-password -s fylum-deploy-user -w)"
-          SSH_KEY="$(security find-generic-password -s fylum-deploy-ssh-key-path -w)"
-          REMOTE_DIR="/opt/fylum/bin"
+          DEPLOY_HOST="$(security find-generic-password -s "scrinol-deploy-host-${DEPLOY_REF}" -w)"
+          DEPLOY_USER="$(security find-generic-password -s scrinol-deploy-user -w)"
+          SSH_KEY="$(security find-generic-password -s scrinol-deploy-ssh-key-path -w)"
+          REMOTE_DIR="/opt/scrinol/bin"
           PREV_BIN="${REMOTE_DIR}/${BIN_NAME}.prev"
           NEW_BIN="${REMOTE_DIR}/${BIN_NAME}.new"
 

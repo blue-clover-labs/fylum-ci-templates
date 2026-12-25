@@ -8,12 +8,12 @@ on:
         required: true
         type: string
       allowlist_crates:
-        description: Space-separated allowed fylum/fy-* direct dependencies for domain isolation (empty = skip)
+        description: Space-separated allowed scrinol/fy-* direct dependencies for domain isolation (empty = skip)
         required: false
         type: string
         default: ""
       publish:
-        description: Publish crate to fylum-registry on push to dev/main
+        description: Publish crate to scrinol-registry on push to dev/main
         required: false
         type: boolean
         default: false
@@ -21,7 +21,7 @@ on:
         description: Cargo registry name configured on runner
         required: false
         type: string
-        default: fylum
+        default: scrinol
       run_semver_check:
         description: Run cargo-semver-checks when installed
         required: false
@@ -34,7 +34,7 @@ permissions:
 jobs:
   verify:
     if: github.event.pull_request.head.repo.full_name == github.repository || github.event_name != 'pull_request'
-    runs-on: [self-hosted, macOS, ARM64, fylum-light]
+    runs-on: [self-hosted, macOS, ARM64, scrinol-light]
     env:
       CARGO_BUILD_JOBS: "1"
       RUSTC_WRAPPER: sccache
@@ -45,7 +45,7 @@ jobs:
         shell: bash
         run: |
           if ! command -v gitleaks >/dev/null 2>&1; then
-            echo "::error::gitleaks is required on fylum-light runner"
+            echo "::error::gitleaks is required on scrinol-light runner"
             exit 1
           fi
           gitleaks detect --source . --no-git --redact
@@ -79,7 +79,7 @@ jobs:
           forbidden = []
           for dep in pkg["dependencies"]:
               name = dep["name"]
-              if name == "fy-host" or name.startswith("fy-") or name.startswith("fylum-"):
+              if name == "fy-host" or name.startswith("fy-") or name.startswith("scrinol-") or name.startswith("fylum-"):
                   if name not in allowed:
                       forbidden.append(name)
 
@@ -106,6 +106,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          TOKEN="$(security find-generic-password -s fylum-ci-registry-token -w)"
+          TOKEN="$(security find-generic-password -s scrinol-ci-registry-token -w)"
           export "CARGO_REGISTRIES_$(echo "$REGISTRY_NAME" | tr '[:lower:]-' '[:upper:]_')_TOKEN=$TOKEN"
           cargo publish -p "$CRATE_NAME" --registry "$REGISTRY_NAME"
