@@ -1,0 +1,152 @@
+name: desktop-release
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Release version (SemVer, without leading v)
+        required: true
+        type: string
+      channel:
+        description: Release channel (dev or stable)
+        required: false
+        type: string
+        default: stable
+      build_macos_x86_64:
+        description: Cross-compile Intel macOS binary (+~80 min)
+        required: false
+        type: boolean
+        default: false
+      build_windows:
+        description: Cross-compile Windows x86_64 installer natively with cargo-xwin + makensis
+        required: false
+        type: boolean
+        default: true
+      build_linux_experimental:
+        description: Experimental Linux cross-build via cargo-zigbuild (no Docker/QEMU)
+        required: false
+        type: boolean
+        default: false
+      r2_bucket:
+        description: Cloudflare R2 bucket name for downloads
+        required: false
+        type: string
+        default: fylum-downloads
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.repository_owner == 'blue-clover-labs'
+    runs-on: [self-hosted, macOS, ARM64, fylum-heavy]
+    env:
+      CARGO_BUILD_JOBS: "1"
+      RUSTC_WRAPPER: sccache
+      SCCACHE_CACHE_SIZE: "10G"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/checkout@v4
+        with:
+          repository: blue-clover-labs/fylum-fleet
+          path: .fleet
+
+      - name: Secret scan (gitleaks)
+        run: gitleaks detect --source . --no-git --redact
+
+      - name: Build, sign, package, and publish desktop artifacts
+        env:
+          VERSION: ${{ inputs.version }}
+          CHANNEL: ${{ inputs.channel }}
+          BUILD_MACOS_X86_64: ${{ inputs.build_macos_x86_64 }}
+          BUILD_WINDOWS: ${{ inputs.build_windows }}
+          BUILD_LINUX_EXP: ${{ inputs.build_linux_experimental }}
+          R2_BUCKET: ${{ inputs.r2_bucket }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          source .fleet/scripts/air-heavy-lock.sh
+          air_heavy_lock_acquire "fylum-desktop-${VERSION}"
+
+          DIST_OUT="dist/v${VERSION}"
+          mkdir -p "$DIST_OUT"
+
+          # 1. macOS arm64 (native, sequential binaries, codesign + notarytool)
+          CARGO_TARGET_DIR="target-mac" cargo build -j 1 --release --target aarch64-apple-darwin -p fylum --bin fylum
+          CARGO_TARGET_DIR="target-mac" cargo build -j 1 --release --target aarch64-apple-darwin -p fylum --bin fylum-cli
+          APPLE_SIGN_ID="$(security find-generic-password -s fylum-apple-dev-id -w)"
+          codesign --force --options runtime --timestamp --sign "$APPLE_SIGN_ID" target-mac/aarch64-apple-darwin/release/fylum
+          codesign --force --options runtime --timestamp --sign "$APPLE_SIGN_ID" target-mac/aarch64-apple-darwin/release/fylum-cli
+          DMG_PATH="${DIST_OUT}/Fylum-${VERSION}-macOS-arm64.dmg"
+          if [[ -x tools/build-macos.sh ]]; then
+            tools/build-macos.sh --dmg --skip-build --out "$DMG_PATH"
+          fi
+          if [[ -f "$DMG_PATH" ]]; then
+            codesign --force --timestamp --sign "$APPLE_SIGN_ID" "$DMG_PATH"
+            xcrun notarytool submit "$DMG_PATH" --keychain-profile "fylum-notary" --wait
+            xcrun stapler staple "$DMG_PATH"
+          fi
+          rm -rf target-mac
+
+          # 2. Optional macOS x86_64 cross-build
+          if [[ "$BUILD_MACOS_X86_64" == "true" ]]; then
+            CARGO_TARGET_DIR="target-mac-x64" cargo build -j 1 --release --target x86_64-apple-darwin -p fylum --bin fylum
+            CARGO_TARGET_DIR="target-mac-x64" cargo build -j 1 --release --target x86_64-apple-darwin -p fylum --bin fylum-cli
+            rm -rf target-mac-x64
+          fi
+
+          # 3. Windows x86_64 (native cross-compile via cargo-xwin + makensis, zero emulators)
+          if [[ "$BUILD_WINDOWS" == "true" ]]; then
+            .fleet/scripts/windows-cross-build.sh \
+              --version "$VERSION" \
+              --out-dir "$DIST_OUT" \
+              --nsis-script "packaging/windows/installer.nsi"
+          fi
+
+          # 4. Optional experimental Linux cross-build via cargo-zigbuild (no Docker/QEMU)
+          if [[ "$BUILD_LINUX_EXP" == "true" ]]; then
+            CARGO_TARGET_DIR="target-linux" cargo zigbuild -j 1 --release --target x86_64-unknown-linux-gnu -p fylum --bin fylum
+            CARGO_TARGET_DIR="target-linux" cargo zigbuild -j 1 --release --target x86_64-unknown-linux-gnu -p fylum --bin fylum-cli
+            rm -rf target-linux
+          fi
+
+          # 5. Checksums + Ed25519-signed manifest.json + atomic R2 publish
+          PREFIX="downloads/v${VERSION}"
+          MANIFEST_KEY="downloads/manifest.json"
+          if [[ "$CHANNEL" == "dev" ]]; then
+            PREFIX="downloads/dev/v${VERSION}"
+            MANIFEST_KEY="downloads/dev/manifest.json"
+          fi
+
+          CF_R2_TOKEN="$(security find-generic-password -s fylum-cf-r2-downloads-token -w)"
+          CLOUDFLARE_API_TOKEN="$CF_R2_TOKEN" python3 - "$DIST_OUT" "$VERSION" "$CHANNEL" "$PREFIX" <<'PY'
+          import hashlib, json, os, sys
+          dist_dir, version, channel, prefix = sys.argv[1:5]
+          files = {}
+          for name in sorted(os.listdir(dist_dir)):
+              path = os.path.join(dist_dir, name)
+              if not os.path.isfile(path) or name.endswith(".json") or name.endswith(".sig"):
+                  continue
+              h = hashlib.sha256()
+              with open(path, "rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              files[name] = {"path": f"{prefix}/{name}", "size": os.path.getsize(path), "sha256": h.hexdigest()}
+          manifest = {"version": version, "channel": channel, "files": files}
+          with open(os.path.join(dist_dir, "manifest.json"), "w") as f:
+              json.dump(manifest, f, indent=2, sort_keys=True)
+          PY
+
+          UPDATER_KEY_PATH="$(security find-generic-password -s fylum-updater-ed25519-path -w)"
+          openssl pkeyutl -sign -inkey "$UPDATER_KEY_PATH" -rawin -in "${DIST_OUT}/manifest.json" -out "${DIST_OUT}/manifest.json.sig"
+
+          for f in "$DIST_OUT"/*; do
+            name="$(basename "$f")"
+            [[ "$name" == "manifest.json" || "$name" == "manifest.json.sig" ]] && continue
+            CLOUDFLARE_API_TOKEN="$CF_R2_TOKEN" npx --yes wrangler r2 object put "${R2_BUCKET}/${PREFIX}/${name}" --file "$f" --cache-control "public, max-age=31536000, immutable"
+          done
+
+          # Atomic swap of manifest.json and signature (consumed by fylum-landing and desktop updater)
+          CLOUDFLARE_API_TOKEN="$CF_R2_TOKEN" npx --yes wrangler r2 object put "${R2_BUCKET}/${MANIFEST_KEY}.sig" --file "${DIST_OUT}/manifest.json.sig" --cache-control "public, max-age=60"
+          CLOUDFLARE_API_TOKEN="$CF_R2_TOKEN" npx --yes wrangler r2 object put "${R2_BUCKET}/${MANIFEST_KEY}" --file "${DIST_OUT}/manifest.json" --cache-control "public, max-age=60"

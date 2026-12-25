@@ -1,0 +1,69 @@
+name: web-pages
+
+on:
+  workflow_call:
+    inputs:
+      project_name:
+        description: Cloudflare Pages project name (e.g. fylum-web or fylum-landing)
+        required: true
+        type: string
+      build_command:
+        description: Build command to produce static bundle
+        required: false
+        type: string
+        default: npm run build
+      test_command:
+        description: Optional unit test command
+        required: false
+        type: string
+        default: ""
+      dist_dir:
+        description: Output directory to deploy to Cloudflare Pages
+        required: false
+        type: string
+        default: dist
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-deploy:
+    if: github.event.pull_request.head.repo.full_name == github.repository || github.event_name != 'pull_request'
+    runs-on: [self-hosted, macOS, ARM64, fylum-light]
+    env:
+      NODE_OPTIONS: "--max-old-space-size=1024"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Secret scan (gitleaks)
+        run: gitleaks detect --source . --no-git --redact
+
+      - name: Install dependencies
+        run: |
+          if [[ -f package-lock.json ]]; then
+            npm ci
+          else
+            npm install
+          fi
+
+      - name: Build
+        run: ${{ inputs.build_command }}
+
+      - name: Unit tests
+        if: inputs.test_command != ''
+        run: ${{ inputs.test_command }}
+
+      - name: Deploy to Cloudflare Pages
+        if: github.event_name == 'push' && github.repository_owner == 'blue-clover-labs' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
+        env:
+          PROJECT_NAME: ${{ inputs.project_name }}
+          DIST_DIR: ${{ inputs.dist_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          CF_PAGES_TOKEN="$(security find-generic-password -s fylum-cf-pages-token -w)"
+          BRANCH="preview"
+          [[ "${GITHUB_REF}" == "refs/heads/main" ]] && BRANCH="main"
+          CLOUDFLARE_API_TOKEN="$CF_PAGES_TOKEN" npx --yes wrangler pages deploy "$DIST_DIR" \
+            --project-name "$PROJECT_NAME" \
+            --branch "$BRANCH"
