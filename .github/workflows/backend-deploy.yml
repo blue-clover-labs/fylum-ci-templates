@@ -1,0 +1,97 @@
+name: backend-deploy
+
+on:
+  workflow_call:
+    inputs:
+      binary_name:
+        description: Cargo binary name (e.g. scrinol-sync-server or scrinol-admin)
+        required: true
+        type: string
+      service_name:
+        description: Systemd/Compose service name on target hosts
+        required: true
+        type: string
+      deploy_ref:
+        description: Host inventory group from scrinol-fleet (e.g. canary, production)
+        required: false
+        type: string
+        default: production
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-deploy:
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: [self-hosted, macOS, ARM64, scrinol-light]
+    env:
+      CARGO_BUILD_JOBS: "1"
+      RUSTC_WRAPPER: sccache
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Secret scan (gitleaks)
+        run: gitleaks detect --source . --no-git --redact
+
+      - name: Check SQL expand/contract safety
+        shell: bash
+        run: |
+          if [[ ! -d "migrations" ]]; then exit 0; fi
+          FAILED=0
+          while IFS= read -r -d '' file; do
+            if grep -q -- '-- allow-contract' "$file"; then continue; fi
+            if grep -Eiq '\b(DROP[[:space:]]+TABLE|DROP[[:space:]]+COLUMN|TRUNCATE[[:space:]]+TABLE|RENAME[[:space:]]+COLUMN)\b' "$file"; then
+              echo "::error file=$file::Destructive SQL detected without '-- allow-contract'."
+              FAILED=1
+            fi
+          done < <(find migrations -type f -name '*.sql' -print0)
+          exit "$FAILED"
+
+      - name: Cross-compile static Linux binary (no Docker)
+        env:
+          BIN_NAME: ${{ inputs.binary_name }}
+        run: |
+          cargo zigbuild -j 1 --release --target x86_64-unknown-linux-musl --bin "$BIN_NAME"
+          shasum -a 256 "target/x86_64-unknown-linux-musl/release/${BIN_NAME}" > "target/${BIN_NAME}.sha256"
+
+      - name: Canary SSH deploy with --migrate-only and automatic rollback
+        if: github.ref == 'refs/heads/main' && github.repository_owner == 'blue-clover-labs'
+        env:
+          BIN_NAME: ${{ inputs.binary_name }}
+          SERVICE_NAME: ${{ inputs.service_name }}
+          DEPLOY_REF: ${{ inputs.deploy_ref }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN_PATH="target/x86_64-unknown-linux-musl/release/${BIN_NAME}"
+          DEPLOY_HOST="$(security find-generic-password -s "scrinol-deploy-host-${DEPLOY_REF}" -w)"
+          DEPLOY_USER="$(security find-generic-password -s scrinol-deploy-user -w)"
+          SSH_KEY="$(security find-generic-password -s scrinol-deploy-ssh-key-path -w)"
+          REMOTE_DIR="/opt/scrinol/bin"
+          PREV_BIN="${REMOTE_DIR}/${BIN_NAME}.prev"
+          NEW_BIN="${REMOTE_DIR}/${BIN_NAME}.new"
+
+          scp -i "$SSH_KEY" -o BatchMode=yes "$BIN_PATH" "${DEPLOY_USER}@${DEPLOY_HOST}:${NEW_BIN}"
+          ssh -i "$SSH_KEY" -o BatchMode=yes "${DEPLOY_USER}@${DEPLOY_HOST}" "
+            set -euo pipefail
+            chmod +x '${NEW_BIN}'
+            '${NEW_BIN}' --migrate-only
+            if [[ -f '${REMOTE_DIR}/${BIN_NAME}' ]]; then
+              cp '${REMOTE_DIR}/${BIN_NAME}' '${PREV_BIN}'
+            fi
+            mv '${NEW_BIN}' '${REMOTE_DIR}/${BIN_NAME}'
+            systemctl restart '${SERVICE_NAME}'
+            for i in \$(seq 1 15); do
+              if curl -fsS http://127.0.0.1:8080/readyz >/dev/null 2>&1; then
+                echo 'canary healthy'
+                exit 0
+              fi
+              sleep 2
+            done
+            echo 'ERROR: canary failed /readyz — rolling back' >&2
+            if [[ -f '${PREV_BIN}' ]]; then
+              mv '${PREV_BIN}' '${REMOTE_DIR}/${BIN_NAME}'
+              systemctl restart '${SERVICE_NAME}'
+            fi
+            exit 1
+          "

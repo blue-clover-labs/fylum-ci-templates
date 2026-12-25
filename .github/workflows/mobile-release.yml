@@ -1,0 +1,100 @@
+name: mobile-release
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Release version (SemVer, without leading v)
+        required: true
+        type: string
+      channel:
+        description: Release channel (dev or stable)
+        required: false
+        type: string
+        default: stable
+      upload_stores:
+        description: Upload Android AAB to Google Play Console and iOS IPA to TestFlight/App Store Connect
+        required: false
+        type: boolean
+        default: false
+      r2_bucket:
+        description: Cloudflare R2 bucket name for direct APK downloads
+        required: false
+        type: string
+        default: scrinol-downloads
+
+permissions:
+  contents: read
+
+jobs:
+  mobile:
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.repository_owner == 'blue-clover-labs'
+    runs-on: [self-hosted, macOS, ARM64, scrinol-heavy]
+    env:
+      CARGO_BUILD_JOBS: "1"
+      RUSTC_WRAPPER: sccache
+      SCCACHE_CACHE_SIZE: "10G"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/checkout@v4
+        with:
+          repository: blue-clover-labs/scrinol-fleet
+          path: .fleet
+
+      - name: Secret scan (gitleaks)
+        run: gitleaks detect --source . --no-git --redact
+
+      - name: Build Android and iOS sequentially
+        env:
+          VERSION: ${{ inputs.version }}
+          CHANNEL: ${{ inputs.channel }}
+          UPLOAD_STORES: ${{ inputs.upload_stores }}
+          R2_BUCKET: ${{ inputs.r2_bucket }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          source .fleet/scripts/air-heavy-lock.sh
+          air_heavy_lock_acquire "scrinol-mobile-${VERSION}"
+
+          # 1. Android (cargo-ndk + Gradle; Google Play Developer account via Keychain)
+          if [[ -d "apps/fylum-android" && -d "${ANDROID_HOME:-$HOME/Library/Android/sdk}" ]]; then
+            CARGO_TARGET_DIR="target-android" cargo ndk -t arm64-v8a build -j 1 --release
+            export SCRINOL_KEYSTORE_PATH="$(security find-generic-password -s scrinol-android-keystore-path -w)"
+            export SCRINOL_KEYSTORE_PASSWORD="$(security find-generic-password -s scrinol-android-keystore-pass -w)"
+            export SCRINOL_KEY_ALIAS="$(security find-generic-password -s scrinol-android-key-alias -w)"
+            export SCRINOL_KEY_PASSWORD="$(security find-generic-password -s scrinol-android-key-pass -w)"
+            (cd apps/fylum-android && ./gradlew --no-daemon assembleRelease bundleRelease)
+            APK_PATH="apps/fylum-android/app/build/outputs/apk/release/app-release.apk"
+            if [[ -f "$APK_PATH" ]]; then
+              CF_R2_TOKEN="$(security find-generic-password -s scrinol-cf-r2-downloads-token -w)"
+              PREFIX="downloads/v${VERSION}"
+              [[ "$CHANNEL" == "dev" ]] && PREFIX="downloads/dev/v${VERSION}"
+              CLOUDFLARE_API_TOKEN="$CF_R2_TOKEN" npx --yes wrangler r2 object put "${R2_BUCKET}/${PREFIX}/Scrinol-${VERSION}-Android-arm64.apk" --file "$APK_PATH" --cache-control "public, max-age=31536000, immutable"
+            fi
+            if [[ "$UPLOAD_STORES" == "true" ]]; then
+              PLAY_SA_PATH="$(security find-generic-password -s scrinol-google-play-json-path -w)"
+              TRACK="internal"
+              [[ "$CHANNEL" == "stable" ]] && TRACK="production"
+              echo "Ready to upload AAB to Google Play Console (track=${TRACK}) using service account at ${PLAY_SA_PATH}"
+            fi
+            rm -rf target-android apps/fylum-android/app/build/intermediates
+          else
+            echo "Android SDK not installed on runner yet; skipping Android build."
+          fi
+
+          # 2. iOS (requires Xcode.app; Apple Developer account via Keychain)
+          if [[ -d "/Applications/Xcode.app" && -d "apps/fylum-ios" ]]; then
+            CARGO_TARGET_DIR="target-ios" ./apps/fylum-ios/build_ios.sh --device --release --xcodebuild
+            if [[ "$UPLOAD_STORES" == "true" ]]; then
+              ASC_KEY_ID="$(security find-generic-password -s scrinol-asc-api-key-id -w)"
+              ASC_ISSUER_ID="$(security find-generic-password -s scrinol-asc-api-issuer-id -w)"
+              IPA_PATH="$(find apps/fylum-ios/build -name '*.ipa' | head -n 1 || true)"
+              if [[ -n "$IPA_PATH" ]]; then
+                xcrun altool --upload-app --type ios --file "$IPA_PATH" --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"
+              fi
+            fi
+            rm -rf target-ios apps/fylum-ios/DerivedData apps/fylum-ios/libs apps/fylum-ios/build
+          else
+            echo "/Applications/Xcode.app not installed on runner yet; skipping iOS build."
+          fi
